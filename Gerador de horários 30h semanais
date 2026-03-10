@@ -1,0 +1,487 @@
+# ===============================
+# INSTALAÇÃO
+# ===============================
+!pip install ortools pandas gspread oauth2client openpyxl
+
+# ===============================
+# IMPORTAÇÕES
+# ===============================
+import pandas as pd
+from ortools.sat.python import cp_model
+from google.colab import auth
+import gspread
+from google.auth import default
+
+# ===============================
+# CONFIGURAÇÕES
+# ===============================
+PLANILHA_ID = '1qU7o4rn4519AYh890E93iCigdw3PLgNDd6tHevab8JU'
+
+DIAS_MAP = {
+    'Segunda':0,'Terça':1,'Quarta':2,'Quinta':3,'Sexta':4,
+    'Segunda-feira':0,'Terça-feira':1,'Quarta-feira':2,
+    'Quinta-feira':3,'Sexta-feira':4
+}
+
+DIAS_NOMES = ['Segunda','Terça','Quarta','Quinta','Sexta']
+
+AULAS_DIA = 6               # 6 aulas por dia
+DIAS = range(5)
+HORARIOS = range(AULAS_DIA)  # 0 a 5
+
+# Blocos de 2 aulas: (0,1), (2,3), (4,5)
+BLOCOS = [(0,1), (2,3), (4,5)]
+
+# Cores predefinidas (RGB) para os professores – paleta suave
+CORES = [
+    (0.98, 0.9, 0.9),   # vermelho claro
+    (0.9, 0.98, 0.9),   # verde claro
+    (0.9, 0.9, 0.98),   # azul claro
+    (0.98, 0.98, 0.8),  # amarelo claro
+    (0.98, 0.8, 0.98),  # rosa claro
+    (0.8, 0.98, 0.98),  # ciano claro
+    (0.98, 0.85, 0.7),  # laranja claro
+    (0.85, 0.7, 0.98),  # lavanda
+    (0.7, 0.98, 0.85),  # menta
+    (0.98, 0.7, 0.7),   # salmão
+]
+
+# ===============================
+# CARREGAR DADOS DO SHEETS
+# ===============================
+def carregar_dados_sheets(id_planilha):
+    auth.authenticate_user()
+    creds,_ = default()
+    gc = gspread.authorize(creds)
+    planilha = gc.open_by_key(id_planilha)
+    df_matriz = pd.DataFrame(planilha.worksheet('Matriz_Curricular').get_all_records())
+    df_profs = pd.DataFrame(planilha.worksheet('Professores').get_all_records())
+    # Limpeza básica
+    df_matriz['Professor_ID'] = df_matriz['Professor_ID'].str.strip()
+    df_profs['Professor_ID'] = df_profs['Professor_ID'].str.strip()
+    return df_matriz, df_profs, gc
+
+# ===============================
+# INTERPRETAR INDISPONIBILIDADE
+# ===============================
+def interpretar_indisponibilidade(texto):
+    if pd.isna(texto) or str(texto).strip()=="":
+        return [],[]
+    dias_bloqueados=[]
+    aulas_bloqueadas=[]
+    itens=str(texto).split(',')
+    for item in itens:
+        item=item.strip()
+        texto_parte=""
+        numero_parte=""
+        for c in item:
+            if c.isdigit():
+                numero_parte+=c
+            else:
+                texto_parte+=c
+        texto_parte=texto_parte.strip().capitalize()
+        if texto_parte not in DIAS_MAP:
+            continue
+        d=DIAS_MAP[texto_parte]
+        if numero_parte=="":
+            dias_bloqueados.append(d)
+        else:
+            for digito in numero_parte:
+                aula=int(digito)-1
+                aulas_bloqueadas.append((d,aula))
+    return dias_bloqueados,aulas_bloqueadas
+
+# ===============================
+# DIAGNÓSTICO DE INVIABILIDADE
+# ===============================
+def diagnostico(df_matriz, df_profs):
+    print("\n" + "="*50)
+    print("🔍 DIAGNÓSTICO PRELIMINAR")
+    print("="*50)
+
+    # 1. Carga por professor vs máximo
+    print("\n📊 CARGA POR PROFESSOR:")
+    carga_prof = df_matriz.groupby("Professor_ID")["Aulas_Semanais"].sum()
+    for _, prof in df_profs.iterrows():
+        pid = prof["Professor_ID"]
+        if pid not in carga_prof:
+            continue
+        carga = carga_prof[pid]
+        maximo = prof["Max_Aulas_Semana"]
+        if carga > maximo:
+            print(f"❌ {pid}: {carga} aulas > máximo {maximo} – SOBRECARGA")
+        else:
+            print(f"✅ {pid}: {carga} aulas (máx {maximo})")
+
+    # 2. Carga total por turma (esperado 30)
+    print("\n🏫 CARGA POR TURMA (esperado 30):")
+    carga_turma = df_matriz.groupby("Turma")["Aulas_Semanais"].sum()
+    for turma, carga in carga_turma.items():
+        if carga != 30:
+            print(f"❌ Turma {turma}: {carga} aulas – diferente de 30")
+        else:
+            print(f"✅ Turma {turma}: {carga} aulas")
+
+    # 3. Paridade das cargas individuais
+    print("\n🔢 PARIDADE DAS CARGAS INDIVIDUAIS:")
+    for _, linha in df_matriz.iterrows():
+        if linha["Aulas_Semanais"] % 2 != 0:
+            print(f"⚠️  {linha['Professor_ID']} - {linha['Turma']}: {linha['Aulas_Semanais']} aulas (ímpar) – precisará compartilhar blocos.")
+
+    # 4. Paridade da carga total por turma
+    print("\n🔢 PARIDADE DA CARGA TOTAL POR TURMA:")
+    for turma in df_matriz["Turma"].unique():
+        total = df_matriz[df_matriz["Turma"] == turma]["Aulas_Semanais"].sum()
+        if total % 2 != 0:
+            print(f"❌ Turma {turma}: carga total {total} (ímpar) – inviável com blocos.")
+        else:
+            print(f"✅ Turma {turma}: carga total {total} (par)")
+
+    # 5. Disponibilidade de horários por professor (considerando folgas)
+    print("\n⏰ DISPONIBILIDADE DE HORÁRIOS POR PROFESSOR:")
+    total_periodos = len(DIAS) * len(HORARIOS)  # 30
+    for _, prof in df_profs.iterrows():
+        pid = prof["Professor_ID"]
+        dias_b, aulas_b = interpretar_indisponibilidade(prof.get("Dias_Folga", ""))
+        bloqueados = set()
+        for d in dias_b:
+            for h in HORARIOS:
+                bloqueados.add((d, h))
+        for d, h in aulas_b:
+            bloqueados.add((d, h))
+        disponiveis = total_periodos - len(bloqueados)
+        carga_total = df_matriz[df_matriz["Professor_ID"] == pid]["Aulas_Semanais"].sum()
+        if carga_total > disponiveis:
+            print(f"❌ {pid}: precisa de {carga_total} aulas, mas tem apenas {disponiveis} períodos livres (folgas: {bloqueados})")
+        else:
+            print(f"✅ {pid}: {carga_total} aulas, {disponiveis} períodos livres")
+
+    # 6. Verificar se existe dia sem nenhum professor disponível para uma turma
+    print("\n📅 VERIFICAÇÃO DE DIAS COMPLETAMENTE BLOQUEADOS POR TURMA:")
+    # Pré-processar indisponibilidades por professor
+    prof_bloqueios = {}
+    for _, prof in df_profs.iterrows():
+        pid = prof["Professor_ID"]
+        dias_b, aulas_b = interpretar_indisponibilidade(prof.get("Dias_Folga", ""))
+        bloqueados_por_dia = {d: set() for d in DIAS}
+        for d in dias_b:
+            for h in HORARIOS:
+                bloqueados_por_dia[d].add(h)
+        for d, h in aulas_b:
+            bloqueados_por_dia[d].add(h)
+        prof_bloqueios[pid] = bloqueados_por_dia
+
+    turmas = df_matriz["Turma"].unique()
+    for turma in turmas:
+        profs_turma = df_matriz[df_matriz["Turma"] == turma]["Professor_ID"].unique()
+        for d in DIAS:
+            todos_bloqueados = True
+            for pid in profs_turma:
+                if pid not in prof_bloqueios:
+                    continue
+                if len(prof_bloqueios[pid][d]) < AULAS_DIA:  # menos de 6 horários bloqueados -> tem algum livre
+                    todos_bloqueados = False
+                    break
+            if todos_bloqueados and len(profs_turma) > 0:
+                print(f"❌ Turma {turma} não tem nenhum professor disponível na {DIAS_NOMES[d]} – INVIAVEL")
+
+    print("\n" + "="*50)
+    print("FIM DO DIAGNÓSTICO")
+    print("="*50 + "\n")
+
+# ===============================
+# FUNÇÃO PARA APLICAR CORES NA ABA PROFESSORES
+# ===============================
+def aplicar_cores_professores(spreadsheet, professores_info):
+    ws = spreadsheet.worksheet("Professores")
+    sheet_id = ws.id
+
+    requests = []
+    for idx, info in enumerate(professores_info):
+        nome_prof = info['nome']
+        linha_base = info['linha_inicio']
+        grade = info['grade']
+
+        r, g, b = CORES[idx % len(CORES)]
+        color = {
+            "red": r,
+            "green": g,
+            "blue": b
+        }
+
+        for i_aula in range(AULAS_DIA):
+            linha = linha_base + 2 + i_aula
+            for j_dia in range(5):
+                valor = grade.iloc[i_aula, j_dia]
+                if valor != "PLAN":
+                    requests.append({
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": sheet_id,
+                                "startRowIndex": linha - 1,
+                                "endRowIndex": linha,
+                                "startColumnIndex": j_dia + 1,
+                                "endColumnIndex": j_dia + 2,
+                            },
+                            "cell": {
+                                "userEnteredFormat": {
+                                    "backgroundColor": color
+                                }
+                            },
+                            "fields": "userEnteredFormat.backgroundColor"
+                        }
+                    })
+
+    if requests:
+        spreadsheet.batch_update({"requests": requests})
+        print(f"✅ Formatação aplicada em {len(requests)} células.")
+
+# ===============================
+# OTIMIZAÇÃO
+# ===============================
+def otimizar_horario():
+    df_matriz, df_profs, gc = carregar_dados_sheets(PLANILHA_ID)
+
+    # Executa diagnóstico antes de construir o modelo
+    diagnostico(df_matriz, df_profs)
+
+    model = cp_model.CpModel()
+
+    turmas = df_matriz['Turma'].unique()
+    dias_idx = range(5)
+    horarios_total = range(AULAS_DIA)
+
+    pares_validos = df_matriz[['Professor_ID','Turma','Aulas_Semanais']]
+
+    # -------------------------
+    # VARIÁVEIS
+    # -------------------------
+    x = {}
+    for _,linha in pares_validos.iterrows():
+        p = linha['Professor_ID'].strip()
+        t = linha['Turma']
+        for d in dias_idx:
+            for h in horarios_total:
+                x[(p, t, d, h)] = model.NewBoolVar(f'x_{p}_{t}_{d}_{h}')
+
+    # Dicionário de cargas por (p,t)
+    carga_pt = {}
+    for _, linha in pares_validos.iterrows():
+        p = linha['Professor_ID'].strip()
+        t = linha['Turma']
+        carga_pt[(p, t)] = linha['Aulas_Semanais']
+
+    # -------------------------
+    # RESTRIÇÕES DE GEMINAÇÃO E DISTRIBUIÇÃO DIÁRIA
+    # -------------------------
+    for (p, t), qtd in carga_pt.items():
+        # Variáveis de bloco por dia
+        # Para cada dia, criamos 3 booleanos indicando se o professor ocupa aquele bloco (com 1 ou 2 aulas)
+        b = {}
+        for d in dias_idx:
+            b[d] = [model.NewBoolVar(f'b_{p}_{t}_{d}_{i}') for i in range(3)]  # 3 blocos
+
+        # Relação entre variáveis de bloco e de horário
+        for d in dias_idx:
+            # Bloco 0 (horários 0 e 1)
+            model.Add(x[(p, t, d, 0)] + x[(p, t, d, 1)] >= b[d][0])
+            model.Add(x[(p, t, d, 0)] + x[(p, t, d, 1)] <= 2 * b[d][0])
+            # Bloco 1 (horários 2 e 3)
+            model.Add(x[(p, t, d, 2)] + x[(p, t, d, 3)] >= b[d][1])
+            model.Add(x[(p, t, d, 2)] + x[(p, t, d, 3)] <= 2 * b[d][1])
+            # Bloco 2 (horários 4 e 5)
+            model.Add(x[(p, t, d, 4)] + x[(p, t, d, 5)] >= b[d][2])
+            model.Add(x[(p, t, d, 4)] + x[(p, t, d, 5)] <= 2 * b[d][2])
+
+            # No máximo um bloco por dia (para evitar 4 ou mais aulas)
+            model.Add(sum(b[d]) <= 1)
+
+        # Número total de blocos ocupados (ao longo da semana) deve ser igual a qtd/2 para pares,
+        # mas para ímpares, qtd//2 blocos completos e um bloco com 1 aula. O número de dias com aula é
+        # o número de blocos ocupados. Vamos definir que a soma dos b[d][i] ao longo da semana deve ser
+        # igual ao número de dias em que ele leciona nessa turma. Esse número é limitado.
+        # Para cargas pares, o número de dias é qtd/2 (pois cada dia dá 2 aulas). Para ímpares, o número
+        # de dias é (qtd+1)//2 (pois um dia dá 1 e os demais 2). Mas como em dias com 1 aula ele ocupa um bloco,
+        # o total de blocos ocupados na semana é exatamente o número de dias (pois cada dia só um bloco).
+        # Portanto, a soma de todos os b[d][i] (sobre d e i) deve ser igual ao número de dias com aula.
+        # Vamos calcular esse número:
+        if qtd % 2 == 0:
+            dias_necessarios = qtd // 2
+        else:
+            dias_necessarios = (qtd + 1) // 2
+        model.Add(sum(b[d][i] for d in dias_idx for i in range(3)) == dias_necessarios)
+
+        # Além disso, para cargas pares, nos dias em que ele está presente, ele deve ter exatamente 2 aulas,
+        # o que já é garantido pela relação b e x (pois se b=1, a soma no bloco pode ser 1 ou 2; mas queremos 2).
+        # Precisamos forçar que, se qtd é par, então em qualquer dia com b=1, a soma no bloco seja 2.
+        if qtd % 2 == 0:
+            for d in dias_idx:
+                for i in range(3):
+                    # Se b=1, então as duas aulas do bloco devem ser 1
+                    model.Add(x[(p, t, d, BLOCOS[i][0])] == 1).OnlyEnforceIf(b[d][i])
+                    model.Add(x[(p, t, d, BLOCOS[i][1])] == 1).OnlyEnforceIf(b[d][i])
+        # Para ímpares, não forçamos: pode ser 1 ou 2 no bloco. O solver escolherá.
+
+    # -------------------------
+    # CARGA HORÁRIA (exata)
+    # -------------------------
+    for _,linha in pares_validos.iterrows():
+        p = linha['Professor_ID'].strip()
+        t = linha['Turma']
+        qtd = linha['Aulas_Semanais']
+        model.Add(sum(x[(p,t,d,h)] for d in dias_idx for h in horarios_total) == qtd)
+
+    # -------------------------
+    # FOLGAS
+    # -------------------------
+    for _,prof in df_profs.iterrows():
+        p_id = prof['Professor_ID'].strip()
+        dias_bloq, aulas_bloq = interpretar_indisponibilidade(prof['Dias_Folga'])
+        turmas_prof = pares_validos[pares_validos['Professor_ID'].str.strip() == p_id]['Turma'].unique()
+
+        # dia inteiro
+        for d in dias_bloq:
+            model.Add(sum(x[(p_id, t, d, h)] for t in turmas_prof for h in horarios_total) == 0)
+
+        # aula específica
+        for (d, h) in aulas_bloq:
+            for t in turmas_prof:
+                model.Add(x[(p_id, t, d, h)] == 0)
+
+    # -------------------------
+    # CONFLITOS
+    # -------------------------
+    for d in dias_idx:
+        for h in horarios_total:
+            # professor em duas turmas
+            for p in df_profs['Professor_ID'].str.strip():
+                turmas_prof = pares_validos[pares_validos['Professor_ID'].str.strip() == p]['Turma'].unique()
+                model.AddAtMostOne(x[(p, t, d, h)] for t in turmas_prof)
+
+            # turma com dois professores
+            for t in turmas:
+                profs_turma = pares_validos[pares_validos['Turma'] == t]['Professor_ID'].str.strip().unique()
+                model.AddAtMostOne(x[(p, t, d, h)] for p in profs_turma)
+
+    # -------------------------
+    # BLOCOS DE 2 AULAS POR TURMA (geminados na turma)
+    # -------------------------
+    for t in turmas:
+        profs_turma = pares_validos[pares_validos['Turma'] == t]['Professor_ID'].str.strip().unique()
+        for d in dias_idx:
+            # Para cada bloco, a soma dos dois horários deve ser igual
+            for (h1, h2) in BLOCOS:
+                soma1 = sum(x[(p, t, d, h1)] for p in profs_turma)
+                soma2 = sum(x[(p, t, d, h2)] for p in profs_turma)
+                model.Add(soma1 == soma2)
+
+    # -------------------------
+    # CARGA DIÁRIA POR TURMA (exatamente 6 aulas por dia)
+    # -------------------------
+    for t in turmas:
+        profs_turma = pares_validos[pares_validos['Turma'] == t]['Professor_ID'].str.strip().unique()
+        for d in dias_idx:
+            total_dia = sum(x[(p, t, d, h)] for p in profs_turma for h in horarios_total)
+            model.Add(total_dia == AULAS_DIA)  # 6
+
+    # -------------------------
+    # SOLVER
+    # -------------------------
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = 60
+
+    status = solver.Solve(model)
+
+    # -------------------------
+    # EXPORTAR PLANILHA
+    # -------------------------
+    if status in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+        print("\n✅ Horário gerado com sucesso!")
+
+        nova_planilha = gc.create("Horario_Escolar")
+
+        # --- Aba principal: horários de todas as turmas ---
+        aba_principal = nova_planilha.sheet1
+        aba_principal.update([["HORÁRIOS DAS TURMAS"]])
+
+        linha_atual = 2
+        for t in turmas:
+            grade = pd.DataFrame(
+                '',
+                index=[f'{i+1}ª aula' for i in range(AULAS_DIA)],
+                columns=DIAS_NOMES
+            )
+
+            for (p, turma, d, h), var in x.items():
+                if solver.Value(var) == 1 and turma == t:
+                    grade.iloc[h, d] = p
+
+            # Cabeçalho da turma
+            aba_principal.update(f"A{linha_atual}", [[f"TURMA {t}"]])
+            linha_atual += 1
+
+            # Tabela da turma
+            tabela = (
+                [["Aula"] + DIAS_NOMES] +
+                [[idx] + list(grade.loc[idx]) for idx in grade.index]
+            )
+            aba_principal.update(f"A{linha_atual}", tabela)
+            linha_atual += len(tabela) + 2  # espaço entre turmas
+
+        # --- Aba única para todos os professores (com linhas suficientes) ---
+        aba_profs = nova_planilha.add_worksheet(title="Professores", rows=1000, cols=10)
+
+        linha_prof = 1
+        professores_info = []  # para guardar dados da formatação
+
+        for idx, (_, prof) in enumerate(df_profs.iterrows()):
+            pid = prof['Professor_ID']
+            # Cabeçalho do professor
+            aba_profs.update(f"A{linha_prof}", [[f"Professor: {pid}"]])
+            linha_prof += 1
+
+            # Grade do professor (6 aulas x 5 dias)
+            grade_prof = pd.DataFrame(
+                "PLAN",
+                index=[f'{i+1}ª aula' for i in range(AULAS_DIA)],
+                columns=DIAS_NOMES
+            )
+
+            for (p, turma, d, h), var in x.items():
+                if solver.Value(var) == 1 and p == pid:
+                    grade_prof.iloc[h, d] = turma
+
+            # Monta tabela do professor
+            tabela_prof = (
+                [["Aula"] + DIAS_NOMES] +
+                [[idx] + list(grade_prof.loc[idx]) for idx in grade_prof.index]
+            )
+            aba_profs.update(f"A{linha_prof}", tabela_prof)
+
+            # Guarda informações para colorir
+            professores_info.append({
+                'nome': pid,
+                'linha_inicio': linha_prof - 1,  # linha onde está o cabeçalho do professor
+                'grade': grade_prof
+            })
+
+            linha_prof += len(tabela_prof) + 2  # espaço entre professores
+
+        # Aplica cores na aba professores
+        aplicar_cores_professores(nova_planilha, professores_info)
+
+        print("\nPlanilha criada no Google Drive")
+        print(nova_planilha.url)
+
+    else:
+        print("\n❌ MODELO INVIÁVEL")
+        print("Revise as mensagens de diagnóstico acima para ajustar os dados ou as restrições.")
+        print("\nEstatísticas do solver:")
+        print(f"  - Conflitos: {solver.NumConflicts()}")
+        print(f"  - Branches : {solver.NumBranches()}")
+        print(f"  - Tempo    : {solver.WallTime():.2f} s")
+
+# ===============================
+# EXECUTAR
+# ===============================
+otimizar_horario()
