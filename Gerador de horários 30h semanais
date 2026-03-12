@@ -481,6 +481,74 @@ def otimizar_horario():
         print(f"  - Branches : {solver.NumBranches()}")
         print(f"  - Tempo    : {solver.WallTime():.2f} s")
 
+        # ===============================
+        # DIAGNÓSTICO ADICIONAL: TESTAR CADA TURMA ISOLADAMENTE
+        # ===============================
+        print("\n" + "="*50)
+        print("🔍 DIAGNÓSTICO DE TURMAS ISOLADAS")
+        print("="*50)
+
+        # Pré-processar indisponibilidades por professor (já temos prof_bloqueios)
+        prof_bloqueios = {}
+        for _, prof in df_profs.iterrows():
+            pid = prof["Professor_ID"]
+            dias_b, aulas_b = interpretar_indisponibilidade(prof.get("Dias_Folga", ""))
+            bloqueados_por_dia = {d: set() for d in DIAS}
+            for d in dias_b:
+                for h in HORARIOS:
+                    bloqueados_por_dia[d].add(h)
+            for d, h in aulas_b:
+                bloqueados_por_dia[d].add(h)
+            prof_bloqueios[pid] = bloqueados_por_dia
+
+        for turma in turmas:
+            print(f"\n--- Testando turma {turma} ---")
+            df_turma = df_matriz[df_matriz["Turma"] == turma]
+            profs_turma = df_turma["Professor_ID"].unique()
+            cargas = {row["Professor_ID"]: row["Aulas_Semanais"] for _, row in df_turma.iterrows()}
+
+            model_turma = cp_model.CpModel()
+            y = {}
+            for pid in profs_turma:
+                for d in DIAS:
+                    for h in HORARIOS:
+                        y[(pid, d, h)] = model_turma.NewBoolVar(f'y_{pid}_{d}_{h}')
+
+            # Restrições de carga
+            for pid, qtd in cargas.items():
+                model_turma.Add(sum(y[(pid, d, h)] for d in DIAS for h in HORARIOS) == qtd)
+
+            # Restrições de disponibilidade
+            for pid in profs_turma:
+                bloqueios = prof_bloqueios.get(pid, {d: set() for d in DIAS})
+                for d in DIAS:
+                    for h in HORARIOS:
+                        if h in bloqueios[d]:
+                            model_turma.Add(y[(pid, d, h)] == 0)
+
+            # Restrições diárias: no máximo 3 aulas por professor na mesma turma por dia (ajuste se necessário)
+            for pid in profs_turma:
+                for d in DIAS:
+                    model_turma.Add(sum(y[(pid, d, h)] for h in HORARIOS) <= 3)
+
+            # Restrições da turma: exatamente 6 aulas por dia
+            for d in DIAS:
+                model_turma.Add(sum(y[(pid, d, h)] for pid in profs_turma for h in HORARIOS) == 6)
+
+            solver_turma = cp_model.CpSolver()
+            solver_turma.parameters.max_time_in_seconds = 10
+            status_turma = solver_turma.Solve(model_turma)
+
+            if status_turma in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+                print(f"✅ Turma {turma} é viável isoladamente.")
+            else:
+                print(f"❌ Turma {turma} é inviável mesmo isoladamente!")
+                print("   Possíveis causas: falta de professores disponíveis em algum dia para fechar 6 aulas, ou carga incompatível com disponibilidades.")
+
+        print("\n" + "="*50)
+        print("FIM DO DIAGNÓSTICO DE TURMAS ISOLADAS")
+        print("="*50 + "\n")
+
 # ===============================
 # EXECUTAR
 # ===============================
